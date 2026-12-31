@@ -1,5 +1,0 @@
----
----
-<link rel="stylesheet" href="styles.css" type="text/css">
-
-I am Yudi Zhang, a PhD student in the [Department of Statistics](https://www.stat.iastate.edu/) at Iowa State University. I am interested in bioinformatics, statistical modelling and statistical computing.

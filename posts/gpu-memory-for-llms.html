@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPUs and GPU Memory for LLMs: What Every MLE Should Know · zyd</title>
+<meta name="description" content="The GPU background behind two LLM questions: will the model fit, and how fast will it run?">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"
+  onload="renderMathInElement(document.querySelector('.prose'),{delimiters:[{left:'$$',right:'$$',display:true},{left:'\\(',right:'\\)',display:false}]})"></script>
+<link rel="stylesheet" href="../style.css">
+<script src="../site.js"></script>
+</head>
+<body>
+<!--zyd:header--><header class="wide masthead">
+  <a class="wordmark" href="../index.html" aria-label="zyd, home"><span class="zyd"><i>z</i><i>y</i><i>d</i></span></a>
+  <nav class="menu"><a href="../index.html">Posts</a><a href="../archive.html">Archive</a><a href="../tags.html">Tags</a><a href="../search.html">Search</a>
+    <a href="https://scholar.google.com/citations?hl=en&user=EMOt1hIAAAAJ&view_op=list_works&sortby=pubdate" target="_blank" rel="noopener">Scholar ↗</a>
+    <button class="theme" type="button" aria-label="Switch light or dark theme">◐</button></nav>
+</header><!--/zyd:header-->
+<main data-slug="gpu-memory-for-llms">
+<div class="post-wrap">
+
+  <aside class="toc toc-side" aria-label="Contents"><div class="inner"></div></aside>
+
+  <article class="col">
+    <header class="post-head">
+      <!--zyd:eyebrow--><div class="eyebrow"><a class="t" href="../index.html">Posts</a><span>/</span><a class="chip" href="../tags.html#systems" style="--c:var(--retrieval)"><span class="dot"></span>ML Systems</a><a class="chip" href="../tags.html#llm" style="--c:var(--llm)"><span class="dot"></span>LLMs</a><span>Dec 30, 2026</span><span>30 min read</span></div><!--/zyd:eyebrow-->
+      <h1>GPUs and GPU Memory for LLMs: What Every MLE Should Know</h1>
+      <p class="dek">Almost every practical LLM question reduces to two: <b>will it fit</b>, and <b>how fast will it run</b>. Both are answered by the same few facts about GPUs. This post collects them, with the back-of-the-envelope math I wish I had learned first.</p>
+    </header>
+
+    <nav class="toc toc-inline" aria-label="Contents">
+      <b>Contents</b>
+      <ol>
+        <li><a href="#tldr">TL;DR</a></li>
+        <li><a href="#anatomy">Inside a GPU</a>
+          <ol><li><a href="#hierarchy">The memory hierarchy</a></li><li><a href="#gpus">Datacenter GPUs at a glance</a></li><li><a href="#interconnect">Between GPUs</a></li></ol></li>
+        <li><a href="#bytes">Bytes per number</a></li>
+        <li><a href="#inference-memory">Inference memory</a>
+          <ol><li><a href="#weights">Weights</a></li><li><a href="#kv-cache">The KV cache</a></li><li><a href="#overhead">Activations and overhead</a></li><li><a href="#calculator">Will it fit? A calculator</a></li></ol></li>
+        <li><a href="#training-memory">Training memory</a>
+          <ol><li><a href="#states">16 bytes per parameter</a></li><li><a href="#activations">Activations</a></li><li><a href="#sharding">Sharding: ZeRO and FSDP</a></li><li><a href="#peft">LoRA and QLoRA</a></li></ol></li>
+        <li><a href="#speed">How fast? The roofline model</a>
+          <ol><li><a href="#intensity">Arithmetic intensity</a></li><li><a href="#prefill-decode">Prefill vs. decode</a></li><li><a href="#batching">Why batching matters</a></li><li><a href="#training-time">Training time from 6ND</a></li></ol></li>
+        <li><a href="#toolbox">Which optimization fixes which bottleneck</a></li>
+        <li><a href="#oom">Debugging OOM in PyTorch</a></li>
+        <li><a href="#references">References</a></li>
+      </ol>
+    </nav>
+
+    <div class="prose">
+
+      <h2 id="tldr">TL;DR</h2>
+      <div class="finding"><b>Numbers worth memorizing</b>
+        <ul style="margin:6px 0 0">
+          <li><b>Weights:</b> params × bytes. 1B params in BF16 is 2 GB; a 70B model is ~140 GB.</li>
+          <li><b>KV cache per token:</b> \(2 \times \text{layers} \times \text{kv\_heads} \times \text{head\_dim} \times \text{bytes}\). Llama-3-8B: 128 KiB/token.</li>
+          <li><b>Full fine-tuning with Adam:</b> ~16 bytes per parameter before activations. 7B → 112 GB.</li>
+          <li><b>FLOPs:</b> ~2N per token for a forward pass, ~6N per token for training.</li>
+          <li><b>H100 ridge point:</b> ~295 FLOPs per byte of HBM traffic. Below that you're memory-bound, and single-stream decoding sits at ~1.</li>
+          <li><b>Decode speed ceiling:</b> HBM bandwidth ÷ bytes read per token.</li>
+        </ul>
+      </div>
+
+      <h2 id="anatomy">Inside a GPU</h2>
+      <p>A GPU is a large array of <strong>streaming multiprocessors</strong> (SMs). An H100 SXM has 132 of them. Each SM has its own registers, a small fast scratchpad (shared memory / L1), and <strong>tensor cores</strong>: units that do small matrix multiply-accumulates in one instruction and provide nearly all of the advertised FLOPs. The general-purpose "CUDA cores" handle everything else (elementwise ops, softmax, reductions) at a much lower rate.</p>
+      <p>The key fact for LLMs: <strong>compute has grown much faster than memory bandwidth</strong>. An H100 can do about 989 TFLOP/s of dense BF16 matrix math but can only read about 3.35 TB/s from its main memory. Most of what makes LLM systems hard follows from that gap.</p>
+
+      <h3 id="hierarchy">The memory hierarchy</h3>
+      <p>Data has to move toward the tensor cores through several levels, each smaller and faster than the one below:</p>
+      <table>
+        <thead><tr><th>Level</th><th>Size (H100 SXM)</th><th>Scope</th><th>What lives there</th></tr></thead>
+        <tbody>
+          <tr><td>Registers</td><td class="n">256 KB / SM</td><td>one thread</td><td>operands being computed on right now</td></tr>
+          <tr><td>Shared memory / L1</td><td class="n">up to 228 KB / SM</td><td>one SM</td><td>tiles of matrices a kernel is working on</td></tr>
+          <tr><td>L2 cache</td><td class="n">50 MB</td><td>whole GPU</td><td>recently used data, managed by hardware</td></tr>
+          <tr><td>HBM ("GPU memory")</td><td class="n">80 GB, 3.35 TB/s</td><td>whole GPU</td><td>weights, KV cache, activations, optimizer state</td></tr>
+          <tr><td>Host DRAM</td><td class="n">hundreds of GB</td><td>over PCIe</td><td>offloaded tensors, data loading</td></tr>
+        </tbody>
+      </table>
+      <p>When people say "GPU memory" or "VRAM" they mean <strong>HBM</strong> (high-bandwidth memory), the stacked DRAM next to the GPU die. It is what <code>nvidia-smi</code> reports and what you run out of when you see <code>CUDA out of memory</code>.</p>
+      <p>On-chip SRAM is roughly an order of magnitude faster but thousands of times smaller. The FlashAttention paper estimates ~19 TB/s for an A100's SRAM against 1.5–2.0 TB/s for its HBM <a href="#references">[1]</a>. A well-written kernel loads a tile from HBM once, does as much math on it as possible in SRAM, and writes back only the result. That idea, <em>reuse data on-chip, avoid round trips to HBM</em>, is behind FlashAttention, fused kernels and most of what <code>torch.compile</code> does.</p>
+
+      <h3 id="gpus">Datacenter GPUs at a glance</h3>
+      <table>
+        <thead><tr><th>GPU</th><th>HBM</th><th>Bandwidth</th><th>BF16 dense</th><th>FP8 dense</th></tr></thead>
+        <tbody>
+          <tr><td>A100 SXM</td><td class="n">80 GB</td><td class="n">2.0 TB/s</td><td class="n">312 TFLOP/s</td><td>—</td></tr>
+          <tr><td>H100 SXM</td><td class="n">80 GB</td><td class="n">3.35 TB/s</td><td class="n">989 TFLOP/s</td><td class="n">1,979 TFLOP/s</td></tr>
+          <tr><td>H200 SXM</td><td class="n">141 GB</td><td class="n">4.8 TB/s</td><td class="n">989 TFLOP/s</td><td class="n">1,979 TFLOP/s</td></tr>
+          <tr><td>B200 (HGX)</td><td class="n">180 GB</td><td class="n">8 TB/s</td><td class="n">~2,250 TFLOP/s</td><td class="n">~4,500 TFLOP/s</td></tr>
+        </tbody>
+      </table>
+      <p style="font-size:15px;color:var(--graphite)">Vendor peak figures without sparsity. Datasheets often quote 2× "with sparsity" numbers; ignore those for planning, and check the exact SKU (PCIe and NVL variants differ).</p>
+      <p>Two things stand out. First, the H200 has the <em>same compute</em> as the H100 but 76% more memory and 43% more bandwidth, and it is noticeably faster for LLM inference. That alone tells you inference is mostly a memory problem. Second, each generation adds compute faster than bandwidth, so the gap keeps widening.</p>
+
+      <h3 id="interconnect">Between GPUs</h3>
+      <p>Once a model doesn't fit on one GPU, the links between GPUs matter:</p>
+      <ul>
+        <li><strong>NVLink</strong> connects GPUs inside a server: 600 GB/s per A100, 900 GB/s per H100, 1.8 TB/s per B200 (total bidirectional).</li>
+        <li><strong>PCIe Gen5 x16</strong>: ~64 GB/s each way, an order of magnitude slower. This is the path to CPU memory, which is why CPU offloading is slow.</li>
+        <li><strong>InfiniBand / RoCE</strong> between servers: typically one 400 Gb/s NIC (50 GB/s) per GPU.</li>
+      </ul>
+      <p>This ordering decides how models get split. <em>Tensor parallelism</em> needs an all-reduce in every layer, so it stays inside the NVLink domain (usually 8 GPUs). <em>Pipeline</em> and <em>data parallelism</em> communicate less often and can cross the slower network <a href="#references">[2]</a>.</p>
+
+      <h2 id="bytes">Bytes per number</h2>
+      <p>Every memory estimate starts with how many bytes each number takes:</p>
+      <table>
+        <thead><tr><th>Format</th><th>Bytes</th><th>Typical use</th></tr></thead>
+        <tbody>
+          <tr><td>FP32</td><td class="n">4</td><td>optimizer states, master weights, reductions</td></tr>
+          <tr><td>BF16 / FP16</td><td class="n">2</td><td>default for weights and activations. BF16 keeps FP32's exponent range, so it rarely needs loss scaling</td></tr>
+          <tr><td>FP8 (E4M3 / E5M2)</td><td class="n">1</td><td>inference weights and KV cache on H100+, increasingly training</td></tr>
+          <tr><td>INT8</td><td class="n">1</td><td>weight-only or weight+activation quantization</td></tr>
+          <tr><td>INT4 / FP4</td><td class="n">0.5</td><td>weight-only quantization (GPTQ, AWQ), QLoRA base weights</td></tr>
+        </tbody>
+      </table>
+      <p>Halving the bytes halves memory <em>and</em>, for memory-bound workloads, roughly doubles speed. That's why quantization is the first thing people try for inference.</p>
+
+      <h2 id="inference-memory">Inference memory</h2>
+      <p>Serving memory has three parts: weights, the KV cache, and everything else.</p>
+      $$M_\text{inference} \approx \underbrace{N \cdot b_w}_{\text{weights}} + \underbrace{M_\text{KV}}_{\text{grows with tokens}} + \underbrace{M_\text{act} + M_\text{overhead}}_{\text{small but not zero}}$$
+
+      <h3 id="weights">Weights</h3>
+      <p>Weight memory is parameter count times bytes per parameter. Llama-3-8B (8.03B parameters) is ~16 GB in BF16, ~8 GB in FP8 and ~4.5 GB in 4-bit (quantization adds a little overhead for scales). Llama-3-70B (70.6B parameters) is ~141 GB in BF16: it does not fit on one 80 GB GPU even before the KV cache, so it is either split across GPUs or quantized.</p>
+
+      <h3 id="kv-cache">The KV cache</h3>
+      <p>Autoregressive decoding would be quadratic if every new token recomputed attention keys and values for the whole prefix. Instead, each layer stores the K and V vectors of every past token: the <strong>KV cache</strong>. Its size is</p>
+      $$M_\text{KV} = 2 \times n_\text{layers} \times n_\text{kv\_heads} \times d_\text{head} \times b_\text{kv} \times \text{tokens}$$
+      <p>where the 2 counts K and V, and "tokens" is the sum of context lengths over all concurrent sequences. Plugging in real configs:</p>
+      <table>
+        <thead><tr><th>Model</th><th>Layers</th><th>KV heads</th><th>Per token (BF16)</th><th>One long sequence</th></tr></thead>
+        <tbody>
+          <tr><td>Llama-2-7B (MHA)</td><td class="n">32</td><td class="n">32</td><td class="n">512 KiB</td><td class="n">2.1 GB @ 4k</td></tr>
+          <tr><td>Llama-3-8B (GQA)</td><td class="n">32</td><td class="n">8</td><td class="n">128 KiB</td><td class="n">1.1 GB @ 8k</td></tr>
+          <tr><td>Llama-3-70B (GQA)</td><td class="n">80</td><td class="n">8</td><td class="n">320 KiB</td><td class="n">43 GB @ 128k</td></tr>
+        </tbody>
+      </table>
+      <p>Three lessons hide in this table.</p>
+      <ol>
+        <li><strong>Grouped-query attention is a memory optimization.</strong> Llama-3-8B has 32 query heads but only 8 KV heads <a href="#references">[3]</a>, so its cache is 4× smaller than Llama-2-7B's at almost the same parameter count.</li>
+        <li><strong>The KV cache, not the weights, caps concurrency.</strong> Serve Llama-3-70B in BF16 on two 80 GB GPUs: weights take ~141 GB, leaving ~16 GB after runtime overhead. That is roughly 48k tokens of cache <em>shared by every request in flight</em>: about six users at 8k context.</li>
+        <li><strong>Long context is expensive linearly, per sequence.</strong> A single 128k-token request to a 70B model needs 43 GB of cache, more than half an H100.</li>
+      </ol>
+      <p>A naïve server also wastes cache memory by reserving the maximum length for every request. vLLM's <strong>PagedAttention</strong> stores the cache in fixed-size blocks allocated on demand, like virtual-memory pages, and reports that existing systems wasted 60–80% of KV memory to fragmentation and over-reservation <a href="#references">[4]</a>.</p>
+
+      <h3 id="overhead">Activations and overhead</h3>
+      <p>At inference, activations are transient: each layer's outputs are freed once the next layer consumes them, so they scale with the batch's tokens × hidden size, not with depth. Prefilling a long prompt can still create a sizable temporary peak. Add the CUDA context, cuBLAS/NCCL workspaces and allocator fragmentation, and a rough allowance of 1–3 GB per GPU is prudent. Serving frameworks expose this as a knob: vLLM's <code>gpu_memory_utilization</code> sets the fraction of HBM it may claim, and whatever weights don't use becomes KV cache.</p>
+
+      <h3 id="calculator">Will it fit? A calculator</h3>
+      <p>Pick a preset or type your own config. GB here means 10<sup>9</sup> bytes.</p>
+      <div class="calc" id="calc">
+        <div class="calc-presets" role="group" aria-label="Model presets">
+          <button data-p="l3-8b">Llama-3-8B</button><button data-p="l3-70b">Llama-3-70B</button><button data-p="l2-7b">Llama-2-7B</button>
+        </div>
+        <div class="calc-grid">
+          <label>Parameters (B)<input type="number" id="c-params" step="0.1" min="0"></label>
+          <label>Weight format<select id="c-wb"><option value="2">BF16 · 2 B</option><option value="1">FP8 / INT8 · 1 B</option><option value="0.5">INT4 · 0.5 B</option></select></label>
+          <label>Layers<input type="number" id="c-layers" min="1"></label>
+          <label>KV heads<input type="number" id="c-kvh" min="1"></label>
+          <label>Head dim<input type="number" id="c-hd" min="1"></label>
+          <label>KV cache format<select id="c-kvb"><option value="2">BF16 · 2 B</option><option value="1">FP8 · 1 B</option></select></label>
+          <label>Context length<input type="number" id="c-ctx" min="1" step="1024"></label>
+          <label>Concurrent sequences<input type="number" id="c-batch" min="1"></label>
+          <label>GPU memory (GB)<input type="number" id="c-gpu" min="1"></label>
+          <label>Number of GPUs<input type="number" id="c-n" min="1"></label>
+        </div>
+        <div class="calc-bar" aria-hidden="true"><i class="w"></i><i class="kv"></i><i class="oh"></i></div>
+        <div class="calc-out" aria-live="polite"></div>
+      </div>
+
+      <h2 id="training-memory">Training memory</h2>
+      <p>Training must hold much more than the weights: gradients, optimizer state, and the activations saved for the backward pass.</p>
+
+      <h3 id="states">16 bytes per parameter</h3>
+      <p>Standard mixed-precision training with Adam keeps, per parameter <a href="#references">[5]</a>:</p>
+      <table>
+        <thead><tr><th>Tensor</th><th>Format</th><th>Bytes / param</th></tr></thead>
+        <tbody>
+          <tr><td>Weights used in forward/backward</td><td>BF16</td><td class="n">2</td></tr>
+          <tr><td>Gradients</td><td>BF16</td><td class="n">2</td></tr>
+          <tr><td>Master copy of weights</td><td>FP32</td><td class="n">4</td></tr>
+          <tr><td>Adam first moment \(m\)</td><td>FP32</td><td class="n">4</td></tr>
+          <tr><td>Adam second moment \(v\)</td><td>FP32</td><td class="n">4</td></tr>
+          <tr><td><b>Total</b></td><td></td><td class="n"><b>16</b></td></tr>
+        </tbody>
+      </table>
+      <p>So full fine-tuning a 7B model needs ~112 GB for model states alone, more than one 80 GB GPU <em>before</em> a single activation is stored. A rule of thumb: full fine-tuning needs ~8× the memory of BF16 inference.</p>
+
+      <h3 id="activations">Activations</h3>
+      <p>The backward pass needs intermediate results from the forward pass. For a GPT-style layer with 16-bit activations and no parallelism, Korthikanti et al. <a href="#references">[6]</a> derive</p>
+      $$M_\text{act per layer} \approx s\,b\,h \left(34 + \frac{5\,a\,s}{h}\right) \text{ bytes}$$
+      <p>for sequence length \(s\), micro-batch \(b\), hidden size \(h\) and \(a\) attention heads. The second term is the \(s \times s\) attention matrix, which is why sequence length hurts so much. For \(h = 4096\), \(a = 32\), \(s = 4096\), \(b = 1\):</p>
+      <ul>
+        <li>With the attention matrix materialized: ~3.3 GB per layer, ~104 GB over 32 layers.</li>
+        <li>With FlashAttention, which never stores the \(s \times s\) matrix, only the 34 term remains: ~0.57 GB per layer, ~18 GB total.</li>
+        <li>With <strong>activation checkpointing</strong>, only each layer's input is saved (\(2sbh\) ≈ 34 MB per layer) and the rest is recomputed during backward. Memory drops to ~1 GB plus one layer's worth, at the cost of an extra forward pass (~33% more compute).</li>
+      </ul>
+      <p>Llama-style models use a wider SwiGLU MLP, so treat these as estimates. The scaling is what matters: activations grow linearly with batch and depth, and quadratically with sequence length unless the attention matrix is kept off HBM.</p>
+
+      <h3 id="sharding">Sharding: ZeRO and FSDP</h3>
+      <p>With plain data parallelism, every GPU holds a full copy of all 16 bytes per parameter, which is wasteful. ZeRO <a href="#references">[5]</a> partitions these states across the \(N_d\) data-parallel GPUs:</p>
+      <table>
+        <thead><tr><th>Stage</th><th>Sharded</th><th>Bytes / param / GPU</th><th>7B on 8 GPUs</th></tr></thead>
+        <tbody>
+          <tr><td>DDP (none)</td><td>—</td><td class="n">16</td><td class="n">112 GB</td></tr>
+          <tr><td>ZeRO-1</td><td>optimizer states</td><td class="n">4 + 12/N<sub>d</sub></td><td class="n">38.5 GB</td></tr>
+          <tr><td>ZeRO-2</td><td>+ gradients</td><td class="n">2 + 14/N<sub>d</sub></td><td class="n">26.3 GB</td></tr>
+          <tr><td>ZeRO-3 / FSDP</td><td>+ weights</td><td class="n">16/N<sub>d</sub></td><td class="n">14 GB</td></tr>
+        </tbody>
+      </table>
+      <p>ZeRO-3 (PyTorch's FSDP with full sharding) gathers each layer's weights just before using them and frees them afterwards. It trades extra communication for memory, which works well over NVLink and less well over slow networks.</p>
+
+      <h3 id="peft">LoRA and QLoRA</h3>
+      <p><strong>LoRA</strong> freezes the base model and trains small low-rank adapters. The frozen weights need only 2 bytes per parameter (no gradients, no optimizer state), and the adapters are usually well under 1% of parameters. A 7B LoRA fine-tune therefore needs ~14 GB plus activations instead of ~112 GB.</p>
+      <p><strong>QLoRA</strong> stores the frozen base in 4-bit NF4 (~0.5 bytes per parameter) and backpropagates through it into BF16 adapters. The paper fine-tunes a 65B model on a single 48 GB GPU <a href="#references">[7]</a>.</p>
+
+      <h2 id="speed">How fast? The roofline model</h2>
+      <p>Memory tells you whether something runs. The <strong>roofline model</strong> <a href="#references">[8]</a> tells you how fast, by asking which resource runs out first: compute or memory bandwidth.</p>
+
+      <h3 id="intensity">Arithmetic intensity</h3>
+      <p>A kernel's <strong>arithmetic intensity</strong> is the FLOPs it performs per byte it moves to or from HBM. Its achievable throughput is</p>
+      $$\text{attainable FLOP/s} = \min\left(\text{peak FLOP/s},\; \text{intensity} \times \text{bandwidth}\right)$$
+      <p>The crossover, peak ÷ bandwidth, is the <strong>ridge point</strong>. For an H100 in BF16 it is \(989 \times 10^{12} / 3.35 \times 10^{12} \approx 295\) FLOPs per byte (A100: ~153; B200: ~280). A kernel below the ridge is <em>memory-bound</em>: faster tensor cores won't help, only fewer bytes or more reuse will. A kernel above it is <em>compute-bound</em>.</p>
+      <figure>
+        <svg class="roofline" viewBox="0 0 640 300" role="img" aria-label="Roofline chart: attainable throughput rises with arithmetic intensity until the ridge point near 295 FLOPs per byte, then is flat at peak compute. Batch-1 decode sits far left near 1; prefill sits right of the ridge.">
+          <g class="axis"><line x1="60" y1="250" x2="610" y2="250"/><line x1="60" y1="250" x2="60" y2="30"/></g>
+          <text class="ax" x="335" y="285" text-anchor="middle">arithmetic intensity (FLOPs / byte, log scale)</text>
+          <text class="ax" x="20" y="140" text-anchor="middle" transform="rotate(-90 20 140)">attainable TFLOP/s</text>
+          <polyline class="roof" points="60,235 430,60 610,60"/>
+          <line class="ridge" x1="430" y1="60" x2="430" y2="250"/>
+          <text class="lbl" x="436" y="244">ridge ≈ 295</text>
+          <text class="lbl" x="520" y="50" text-anchor="middle">peak compute, 989 TFLOP/s</text>
+          <text class="lbl" x="150" y="182" transform="rotate(-25.3 150 182)">bandwidth-bound: 3.35 TB/s × intensity</text>
+          <circle class="pt-dec" cx="100" cy="216" r="6"/><text class="lbl" x="112" y="234">decode, batch 1 (≈1)</text>
+          <circle class="pt-bat" cx="341" cy="102" r="6"/><text class="lbl" x="330" y="90" text-anchor="end">decode, batch 64</text>
+          <circle class="pt-pre" cx="542" cy="60" r="6"/><text class="lbl" x="542" y="84" text-anchor="middle">prefill</text>
+        </svg>
+        <figcaption>Fig. 1 · Roofline for an H100 in BF16 (schematic). Decoding one sequence at a time uses well under 1% of the tensor cores.</figcaption>
+      </figure>
+
+      <h3 id="prefill-decode">Prefill vs. decode</h3>
+      <p>LLM inference has two phases with opposite profiles.</p>
+      <p><strong>Prefill</strong> processes the whole prompt in parallel. Each weight matrix is read once and multiplied against thousands of tokens, so intensity is high and prefill is <em>compute-bound</em>. A forward pass costs about \(2N\) FLOPs per token, so prefilling a 2,048-token prompt on Llama-3-8B is \(2 \times 8 \times 10^{9} \times 2048 \approx 3.3 \times 10^{13}\) FLOPs: ~66 ms on an H100 at 50% utilization. This sets <em>time to first token</em>.</p>
+      <p><strong>Decode</strong> generates one token at a time. For each new token, every weight must be read from HBM, yet each 2-byte weight takes part in only 2 FLOPs (a multiply and an add). Intensity is ~1 FLOP/byte, far left of the ridge. Decode is <em>memory-bound</em>, and its speed ceiling is simple:</p>
+      $$\text{tokens/s per sequence} \;\lesssim\; \frac{\text{HBM bandwidth}}{\text{bytes read per token}} \approx \frac{3.35\ \text{TB/s}}{16\ \text{GB}} \approx 209 \quad (\text{Llama-3-8B, BF16, H100})$$
+      <p>Real systems reach a fraction of this bound, but it explains a lot: why FP8 or INT4 weights speed up decoding almost proportionally, why the H200 beats the H100 at the same FLOPs, and why speculative decoding <a href="#references">[9]</a> helps. Speculative decoding verifies several draft tokens in one pass, reading the weights once for several tokens.</p>
+
+      <h3 id="batching">Why batching matters</h3>
+      <p>If 64 sequences decode together, each weight read is shared by 64 tokens, and the intensity of the weight matmuls rises to ~64. Throughput grows almost linearly with batch size while the GPU stays memory-bound, which is why servers batch aggressively and use <em>continuous batching</em> to admit new requests between decode steps.</p>
+      <p>There are two limits. Attention is not shared: each sequence reads its <em>own</em> KV cache, so that traffic grows with batch × context and stays memory-bound however large the batch. And the batch must fit in memory, which brings us back to the KV cache. In LLM serving, memory capacity and memory bandwidth are the same problem seen from two sides.</p>
+
+      <h3 id="training-time">Training time from 6ND</h3>
+      <p>Training costs about \(6N\) FLOPs per token: \(2N\) forward, \(4N\) backward <a href="#references">[10]</a>. With \(D\) training tokens,</p>
+      $$\text{GPU-hours} \approx \frac{6\,N\,D}{\text{peak FLOP/s} \times \text{MFU} \times 3600}$$
+      <p>where MFU (model FLOPs utilization) is the fraction of peak you achieve, typically 35–55% for well-tuned large runs. A 7B model on 1T tokens at 40% MFU on H100s needs about 29,500 GPU-hours.</p>
+      <p>Check the formula against a public run: Llama 2 7B was trained on 2T tokens in 184,320 A100-hours <a href="#references">[11]</a>. Solving for MFU gives \(6 \times 7\text{B} \times 2\text{T} / (184{,}320 \times 3600 \times 312\ \text{TFLOP/s}) \approx 41\%\), right in the expected range.</p>
+
+      <h2 id="toolbox">Which optimization fixes which bottleneck</h2>
+      <p>Most LLM efficiency techniques make more sense once you know which bottleneck they target:</p>
+      <table>
+        <thead><tr><th>Bottleneck</th><th>Techniques</th><th>What changes</th></tr></thead>
+        <tbody>
+          <tr><td>Weights don't fit</td><td>weight quantization (GPTQ, AWQ, FP8); tensor/pipeline parallelism; offloading</td><td>fewer bytes per parameter, or the weights spread over GPUs</td></tr>
+          <tr><td>KV cache too big</td><td>GQA / MQA; PagedAttention; FP8 KV cache; sliding-window attention</td><td>fewer KV bytes per token, less waste</td></tr>
+          <tr><td>Decode is bandwidth-bound</td><td>continuous batching; quantization; speculative decoding</td><td>more tokens per byte read</td></tr>
+          <tr><td>Attention memory traffic</td><td>FlashAttention</td><td>the \(s \times s\) matrix stays in SRAM</td></tr>
+          <tr><td>Optimizer and gradient state</td><td>ZeRO / FSDP; 8-bit optimizers; LoRA / QLoRA</td><td>states sharded, compressed or avoided</td></tr>
+          <tr><td>Training activations</td><td>activation checkpointing; sequence parallelism; FlashAttention</td><td>recompute instead of storing</td></tr>
+          <tr><td>Compute-bound (prefill, training)</td><td>FP8 matmuls; fused kernels; <code>torch.compile</code></td><td>more useful FLOPs per second</td></tr>
+        </tbody>
+      </table>
+
+      <h2 id="oom">Debugging OOM in PyTorch</h2>
+      <p>When the estimate says it should fit and it doesn't, measure. PyTorch uses a caching allocator: freed memory stays reserved for reuse, so <code>nvidia-smi</code> shows the reserved pool plus the CUDA context, not what your tensors actually use.</p>
+<pre><code><span class="kw">import</span> torch
+
+torch.cuda.memory_allocated()      <span class="cm"># bytes held by live tensors</span>
+torch.cuda.memory_reserved()       <span class="cm"># bytes held by the caching allocator</span>
+torch.cuda.reset_peak_memory_stats()
+step()                             <span class="cm"># one training or inference step</span>
+torch.cuda.max_memory_allocated()  <span class="cm"># the peak, which is what OOMs</span>
+
+<span class="cm"># Record a timeline of every allocation, then drop the file</span>
+<span class="cm"># into https://pytorch.org/memory_viz to see who allocated what.</span>
+torch.cuda.memory._record_memory_history(max_entries=<span class="num">100_000</span>)
+step()
+torch.cuda.memory._dump_snapshot(<span class="fn">"snapshot.pickle"</span>)</code></pre>
+      <p>If the peak is well below capacity but you still OOM, fragmentation is the likely cause. Setting <code>PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code> often helps with variable sequence lengths.</p>
+
+      <h2 id="references">References</h2>
+      <ol class="refs">
+        <li>Dao et al. <a href="https://arxiv.org/abs/2205.14135">FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</a>. NeurIPS 2022.</li>
+        <li>Shoeybi et al. <a href="https://arxiv.org/abs/1909.08053">Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism</a>. 2019.</li>
+        <li>Ainslie et al. <a href="https://arxiv.org/abs/2305.13245">GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints</a>. EMNLP 2023.</li>
+        <li>Kwon et al. <a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a>. SOSP 2023.</li>
+        <li>Rajbhandari et al. <a href="https://arxiv.org/abs/1910.02054">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a>. SC 2020.</li>
+        <li>Korthikanti et al. <a href="https://arxiv.org/abs/2205.05198">Reducing Activation Recomputation in Large Transformer Models</a>. MLSys 2023.</li>
+        <li>Dettmers et al. <a href="https://arxiv.org/abs/2305.14314">QLoRA: Efficient Finetuning of Quantized LLMs</a>. NeurIPS 2023.</li>
+        <li>Williams, Waterman and Patterson. <a href="https://doi.org/10.1145/1498765.1498785">Roofline: An Insightful Visual Performance Model for Multicore Architectures</a>. CACM 2009.</li>
+        <li>Leviathan, Kalman and Matias. <a href="https://arxiv.org/abs/2211.17192">Fast Inference from Transformers via Speculative Decoding</a>. ICML 2023.</li>
+        <li>Kaplan et al. <a href="https://arxiv.org/abs/2001.08361">Scaling Laws for Neural Language Models</a>. 2020.</li>
+        <li>Touvron et al. <a href="https://arxiv.org/abs/2307.09288">Llama 2: Open Foundation and Fine-Tuned Chat Models</a>. 2023.</li>
+      </ol>
+    </div>
+
+    <!--zyd:tags--><ul class="post-tags"><li><a class="chip" href="../tags.html#systems" style="--c:var(--retrieval)"><span class="dot"></span>ML Systems</a></li><li><a class="chip" href="../tags.html#llm" style="--c:var(--llm)"><span class="dot"></span>LLMs</a></li></ul><!--/zyd:tags-->
+  </article>
+</div>
+</main>
+<!--zyd:footer--><footer class="wide foot"><span><span class="zyd sm"><i>z</i><i>y</i><i>d</i></span> · © 2026</span>
+  <span><a href="https://scholar.google.com/citations?hl=en&user=EMOt1hIAAAAJ&view_op=list_works&sortby=pubdate" target="_blank" rel="noopener">Google Scholar</a> · <a href="#">RSS</a></span></footer><!--/zyd:footer-->
+
+<script>
+// "Will it fit?" calculator. GB = 1e9 bytes.
+(() => {
+  const PRESETS = {
+    "l3-8b":  { params: 8.03, layers: 32, kvh: 8,  hd: 128, ctx: 8192,   batch: 16, gpu: 80, n: 1 },
+    "l3-70b": { params: 70.6, layers: 80, kvh: 8,  hd: 128, ctx: 8192,   batch: 8,  gpu: 80, n: 2 },
+    "l2-7b":  { params: 6.74, layers: 32, kvh: 32, hd: 128, ctx: 4096,   batch: 16, gpu: 80, n: 1 },
+  };
+  const $ = id => document.getElementById(id);
+  const fields = ["params", "layers", "kvh", "hd", "ctx", "batch", "gpu", "n"];
+  const OVERHEAD_PER_GPU = 2; // GB: CUDA context, workspaces, fragmentation (rough)
+  const gb = x => x >= 100 ? x.toFixed(0) : x.toFixed(1);
+  function load(key) {
+    const p = PRESETS[key];
+    fields.forEach(f => $("c-" + f).value = p[f]);
+    document.querySelectorAll(".calc-presets button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.p === key)));
+    update();
+  }
+  function update() {
+    const v = Object.fromEntries(fields.map(f => [f, Math.max(0, +$("c-" + f).value || 0)]));
+    const wb = +$("c-wb").value, kvb = +$("c-kvb").value;
+    const weights = v.params * wb;                                   // 1e9 params × bytes = GB
+    const perTok = 2 * v.layers * v.kvh * v.hd * kvb;                // bytes
+    const kv = perTok * v.ctx * v.batch / 1e9;
+    const overhead = OVERHEAD_PER_GPU * v.n;
+    const total = weights + kv + overhead, cap = v.gpu * v.n;
+    const room = cap - weights - overhead;
+    const maxSeqs = room > 0 && perTok > 0 ? Math.floor(room * 1e9 / (perTok * v.ctx)) : 0;
+    const pct = x => Math.min(100, x / Math.max(cap, total) * 100).toFixed(2) + "%";
+    const bar = document.querySelector(".calc-bar");
+    bar.querySelector(".w").style.width = pct(weights);
+    bar.querySelector(".kv").style.width = pct(kv);
+    bar.querySelector(".oh").style.width = pct(overhead);
+    bar.style.setProperty("--cap", (cap / Math.max(cap, total) * 100).toFixed(2) + "%");
+    const fits = total <= cap;
+    document.querySelector(".calc-out").innerHTML = `
+      <div><span class="sw w"></span>Weights <b>${gb(weights)} GB</b></div>
+      <div><span class="sw kv"></span>KV cache <b>${gb(kv)} GB</b> <span class="mono">(${(perTok / 1024).toFixed(0)} KiB/token)</span></div>
+      <div><span class="sw oh"></span>Overhead <b>~${gb(overhead)} GB</b></div>
+      <div class="verdict ${fits ? "ok" : "no"}">${fits
+        ? `Fits: ${gb(total)} of ${gb(cap)} GB. Room for about <b>${maxSeqs}</b> sequences at this context length.`
+        : room > 0
+          ? `Doesn't fit: needs ${gb(total)} GB, you have ${gb(cap)} GB. At this context length, at most <b>${maxSeqs}</b> concurrent sequences fit.`
+          : `Doesn't fit: the weights alone need ${gb(weights + overhead)} GB with overhead. Quantize the weights or add GPUs.`}</div>`;
+  }
+  document.addEventListener("DOMContentLoaded", () => {
+    document.querySelectorAll(".calc-presets button").forEach(b => b.addEventListener("click", () => load(b.dataset.p)));
+    document.querySelectorAll("#calc input, #calc select").forEach(el => el.addEventListener("input", update));
+    load("l3-8b");
+  });
+})();
+</script>
+</body>
+</html>
