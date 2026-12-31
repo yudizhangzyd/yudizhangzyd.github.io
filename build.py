@@ -17,6 +17,7 @@ SITE = {
     "scholar": "https://scholar.google.com/citations?hl=en&user=EMOt1hIAAAAJ&view_op=list_works&sortby=pubdate",
     "year": 2026,
     "dek": "zyd · blog",
+    "intro": "Hi, this is Yudi. Welcome to my personal blog.",
 }
 TOPICS = {  # color = a CSS colour variable in style.css
     "systems": {"label": "ML Systems", "color": "retrieval"},
@@ -33,7 +34,15 @@ POSTS = [  # newest first
 e = html.escape
 fmt = lambda d: date.fromisoformat(d).strftime("%b %-d, %Y")
 color = lambda t: f"var(--{TOPICS[t]['color']})"
-ZYD = '<span class="zyd{cls}"><i>z</i><i>y</i><i>d</i></span>'
+# Logo: 羽迪 as one connected glyph (迪 left, 羽 right, both standing on 辶's base line),
+# white strokes on a green rounded square.
+LOGO = ('<svg class="logo-yd{cls}" viewBox="0 0 64 64" aria-hidden="true"><rect class="tile" width="64" height="64" rx="18"/>'
+        '<g class="glyph" transform="translate(7 7) scale(.78)">'
+        '<line x1="9" y1="8.5" x2="12" y2="11.5"/><polyline points="6.5,19 12.5,19 7.5,28"/><polyline points="8.5,34 8.5,54 57,54"/>'
+        '<rect x="15" y="16" width="13" height="28" rx="2"/><line x1="21.5" y1="8" x2="21.5" y2="44"/><line x1="15" y1="30" x2="28" y2="30"/>'
+        '<polyline points="33,10 42,10 42,54"/><line x1="34" y1="22" x2="39" y2="27"/><line x1="34" y1="36" x2="39" y2="41"/>'
+        '<polyline points="48,10 57,10 57,54"/><line x1="49" y1="22" x2="54" y2="27"/><line x1="49" y1="36" x2="54" y2="41"/>'
+        '</g></svg>')
 
 
 def header(active, base):
@@ -41,7 +50,7 @@ def header(active, base):
         cur = ' aria-current="page"' if key == active else ""
         return f'<a href="{base}{href}"{cur}>{label}</a>'
     return f'''<header class="wide masthead">
-  <a class="wordmark" href="{base}index.html" aria-label="zyd, home">{ZYD.format(cls="")}</a>
+  <a class="wordmark" href="{base}index.html" aria-label="Yudi's blog, home">{LOGO.format(cls="")}</a>
   <nav class="menu">{a("index.html", "Posts", "home")}{a("archive.html", "Archive", "archive")}{a("tags.html", "Tags", "tags")}{a("search.html", "Search", "search")}
     <a href="{SITE["scholar"]}" target="_blank" rel="noopener">Scholar ↗</a>
     <button class="theme" type="button" aria-label="Switch light or dark theme">◐</button></nav>
@@ -49,7 +58,7 @@ def header(active, base):
 
 
 def footer(base):
-    return f'''<footer class="wide foot"><span>{ZYD.format(cls=" sm")} · © {SITE["year"]}</span>
+    return f'''<footer class="wide foot"><span class="foot-mark">{LOGO.format(cls=" sm")} © {SITE["year"]} Yudi</span>
   <span><a href="{SITE["scholar"]}" target="_blank" rel="noopener">Google Scholar</a> · <a href="#">RSS</a></span></footer>'''
 
 
@@ -101,6 +110,7 @@ def build():
     # home
     body = f'''<section class="col list-page">
   <h1 class="page-title">Posts</h1>
+  <p class="page-dek">{e(SITE["intro"])}</p>
   <ol class="posts">{"".join(row(p) for p in POSTS)}</ol>
 </section>'''
     (ROOT / "index.html").write_text(page("zyd", "home", body))
